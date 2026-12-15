@@ -70,6 +70,11 @@ rapidsmpf::config::Options options{rapidsmpf::config::get_environment_variables(
     attempting to reserve memory for it. Depending on the context, this may
     result in an empty reservation, an overbooked reservation, or a failure.
 
+    Waiting requests are admitted as soon as memory of their type is freed or
+    released, or its limit is raised: the buffer resource fires a memory hook on
+    these changes, so nothing polls while requests wait. The timeout is a backstop
+    for when nothing that would make room happens.
+
     This option ensures forward progress under memory pressure and prevents the
     system from stalling indefinitely when memory availability fluctuates.
 
@@ -77,9 +82,9 @@ rapidsmpf::config::Options options{rapidsmpf::config::get_environment_variables(
     So when the timeout expires while a spill is executing, the request keeps
     waiting for as long as spilling keeps increasing the memory available, then
     takes one more admission attempt before forcing progress. This extra wait is
-    capped at ten times this timeout. Unless `memory_reserve_spill_on_timeout` is
-    enabled, nothing is spilled on behalf of the request, so a workload that does not
-    spill sees the timeout unchanged.
+    capped at ten times this timeout. Unless `memory_reserve_spill_after` is set,
+    nothing is spilled on behalf of the request, so a workload that does not spill
+    sees the timeout unchanged.
 
     The shuffler uses the same timeout for receive buffers. When no incoming
     payload could get a buffer for this long, the shuffler allocates one in host
@@ -90,12 +95,32 @@ rapidsmpf::config::Options options{rapidsmpf::config::get_environment_variables(
     memory is limited too (see `spill_host_limit`), since otherwise they always fit
     in host memory.
 
+- **`memory_reserve_spill_after`**
+  - **Environment Variable**: `RAPIDSMPF_MEMORY_RESERVE_SPILL_AFTER`
+  - **Default**: `disabled`
+  - **Description**: How long a memory reservation request waits before asking
+    the spill manager for room for the smallest pending request, or `disabled` to
+    never ask. If the value does not include a unit, it is interpreted as seconds.
+
+    Set it to `0` to spill as soon as a request doesn't fit, which is what a caller
+    wants when the memory it waits for can only be freed by spilling, for example
+    a memory type sitting exactly at its limit with spillable data. With the
+    periodic spill thread the request is handled by that thread, with backoff when
+    there is nothing to spill. Without it, the request spills once per wait itself,
+    on an executor thread.
+
+    It is disabled by default for the same reason as
+    `memory_reserve_spill_on_timeout`: spilling for a waiting request can evict
+    queued data that is needed again soon. Callers can override it per request.
+
 - **`memory_reserve_spill_on_timeout`**
   - **Environment Variable**: `RAPIDSMPF_MEMORY_RESERVE_SPILL_ON_TIMEOUT`
   - **Default**: `false`
-  - **Description**: Whether a memory reservation request that reaches
-    `memory_reserve_timeout` asks the spill manager for room before progress is
-    forced.
+  - **Description**: Deprecated, use `memory_reserve_spill_after`. If enabled and
+    `memory_reserve_spill_after` is disabled, it acts as
+    `memory_reserve_spill_after` set to `memory_reserve_timeout`: a memory
+    reservation request that reaches `memory_reserve_timeout` asks the spill
+    manager for room before progress is forced.
 
     When enabled, a request that reaches the timeout doesn't give up and accept
     overbooking right away. It asks the periodic spill thread to make room for the

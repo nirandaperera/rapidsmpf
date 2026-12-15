@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <stack>
 #include <thread>
@@ -24,6 +25,7 @@
 #include <rmm/resource_ref.hpp>
 
 #include <rapidsmpf/error.hpp>
+#include <rapidsmpf/memory/memory_hook.hpp>
 #include <rapidsmpf/memory/scoped_memory_record.hpp>
 #include <rapidsmpf/utils/misc.hpp>
 
@@ -115,6 +117,18 @@ class RmmResourceAdaptorImpl
         return main_record_.current();
     }
 
+    /**
+     * @brief Fire @p hook after every deallocation.
+     *
+     * Must be called before the resource is shared with other threads, since the hook
+     * is read without synchronization on every deallocation.
+     *
+     * @param hook The memory hook of the memory type this resource allocates.
+     */
+    void set_memory_hook(std::shared_ptr<MemoryHook> hook) {
+        memory_hook_ = std::move(hook);
+    }
+
     /// @copydoc RmmResourceAdaptor::begin_scoped_memory_record
     void begin_scoped_memory_record() {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -197,6 +211,10 @@ class RmmResourceAdaptorImpl
             }
         }
         primary_mr_.deallocate(stream, ptr, bytes, alignment);
+        // After the accounting lock is released, so the hook never runs under it.
+        if (memory_hook_ != nullptr) {
+            memory_hook_->fire();
+        }
     }
 
     /**
@@ -237,6 +255,8 @@ class RmmResourceAdaptorImpl
     ScopedMemoryRecord main_record_;
     std::unordered_map<std::thread::id, std::stack<ScopedMemoryRecord>> record_stacks_;
     std::unordered_map<void*, std::thread::id> allocating_threads_;
+
+    std::shared_ptr<MemoryHook> memory_hook_;
 
     rmm::cuda_stream sync_stream_{
         rmm::cuda_stream::flags::non_blocking

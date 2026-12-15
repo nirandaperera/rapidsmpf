@@ -53,6 +53,17 @@ std::int64_t allocated(BufferResource& br, MemoryType mem_type) {
     RAPIDSMPF_FAIL("allocation is not tracked for " + std::string{to_string(mem_type)});
 }
 
+/// @brief A context on @p br with @p options. Its memory reservation instances are the
+/// only ones on @p br, see `BufferResource::attach_memory_hook()`.
+std::shared_ptr<Context> context_on(
+    config::Options options, std::shared_ptr<BufferResource> br, int num_threads
+) {
+    options.insert_if_absent("num_streaming_threads", std::to_string(num_threads));
+    return std::make_shared<Context>(
+        std::move(options), GlobalEnvironment->comm_->logger(), std::move(br)
+    );
+}
+
 }  // namespace
 
 class StreamingMemoryReserveOrWait
@@ -79,6 +90,25 @@ class StreamingMemoryReserveOrWait
     }
 
   protected:
+    /// @brief Rebuild `br` and `ctx` with @p options and return the context's memory
+    /// reservation instance for the memory type under test.
+    ///
+    /// Only one instance may wait on a memory type of a buffer resource, so tests use the
+    /// context's instance rather than constructing their own on `ctx->br()`.
+    MemoryReserveOrWait& use_options(config::Options options) {
+        ctx.reset();
+        br = BufferResource::create(
+            mr_cuda,
+            pinned_properties(mem_type()),
+            {{mem_type(), 0}},
+            std::chrono::milliseconds{1},
+            std::make_shared<StreamPool>(16),
+            Statistics::disabled()
+        );
+        ctx = context_on(std::move(options), br, GetParam().num_threads);
+        return *ctx->memory(mem_type());
+    }
+
     /// @brief The memory type under test.
     static MemoryType mem_type() {
         return GetParam().mem_type;
@@ -179,7 +209,7 @@ TEST_P(StreamingMemoryReserveOrWait, AccessorsReturnExpectedValues) {
         {{"memory_reserve_timeout", config::OptionValue("12345 ms")}}
     };
 
-    MemoryReserveOrWait mrow{options, mem_type(), ctx->executor(), ctx->br()};
+    auto& mrow = use_options(options);
 
     // Executor and buffer resource should match the context.
     EXPECT_EQ(mrow.executor(), ctx->executor());
@@ -190,13 +220,10 @@ TEST_P(StreamingMemoryReserveOrWait, AccessorsReturnExpectedValues) {
 }
 
 TEST_P(StreamingMemoryReserveOrWait, ShutdownEarly) {
-    MemoryReserveOrWait mrow{
-        // Use a very high timeout to effectively disable timeout in this test.
-        config::Options({{"memory_reserve_timeout", config::OptionValue("1 min")}}),
-        mem_type(),
-        ctx->executor(),
-        ctx->br()
-    };
+    // Use a very high timeout to effectively disable timeout in this test.
+    auto& mrow = use_options(
+        config::Options({{"memory_reserve_timeout", config::OptionValue("1 min")}})
+    );
 
     // Create a reserve request while no memory is available.
     set_mem_avail(0);
@@ -237,13 +264,10 @@ struct ReserveLog {
 
 TEST_P(StreamingMemoryReserveOrWait, CheckPriority) {
     ReserveLog log;
-    MemoryReserveOrWait mrow{
-        // Use a very high timeout to effectively disable timeout in this test.
-        config::Options({{"memory_reserve_timeout", config::OptionValue("1 min")}}),
-        mem_type(),
-        ctx->executor(),
-        ctx->br()
-    };
+    // Use a very high timeout to effectively disable timeout in this test.
+    auto& mrow = use_options(
+        config::Options({{"memory_reserve_timeout", config::OptionValue("1 min")}})
+    );
 
     // Create two reserve requests while no memory is available.
     set_mem_avail(0);
@@ -264,12 +288,8 @@ TEST_P(StreamingMemoryReserveOrWait, CheckPriority) {
     // Run the pipeline on a dedicated thread.
     std::thread thd(run_actor_network, std::move(actors));
 
-    // Ensure both requests are submitted and periodic_memory_check has run at least once.
+    // Ensure both requests are queued before memory shows up.
     while (mrow.size() < 2) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    auto const counter = mrow.periodic_memory_check_counter();
-    while (mrow.periodic_memory_check_counter() <= counter) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 
@@ -298,13 +318,10 @@ TEST_P(StreamingMemoryReserveOrWait, CheckPriority) {
 }
 
 TEST_P(StreamingMemoryReserveOrWait, RestartPeriodicTask) {
-    MemoryReserveOrWait mrow{
-        // Use a very high timeout to effectively disable timeout in this test.
-        config::Options({{"memory_reserve_timeout", config::OptionValue("1 min")}}),
-        mem_type(),
-        ctx->executor(),
-        ctx->br()
-    };
+    // Use a very high timeout to effectively disable timeout in this test.
+    auto& mrow = use_options(
+        config::Options({{"memory_reserve_timeout", config::OptionValue("1 min")}})
+    );
 
     // Round 1: create a request, then make memory available.
     set_mem_avail(0);
@@ -345,13 +362,10 @@ TEST_P(StreamingMemoryReserveOrWait, RestartPeriodicTask) {
 }
 
 TEST_P(StreamingMemoryReserveOrWait, NoDeadlockWhenSpawningWithStaleHandle) {
-    MemoryReserveOrWait mrow{
-        // Use a very high timeout to effectively disable timeout in this test.
-        config::Options({{"memory_reserve_timeout", config::OptionValue("1 min")}}),
-        mem_type(),
-        ctx->executor(),
-        ctx->br()
-    };
+    // Use a very high timeout to effectively disable timeout in this test.
+    auto& mrow = use_options(
+        config::Options({{"memory_reserve_timeout", config::OptionValue("1 min")}})
+    );
 
     // Do multiple rounds to increase the chance we hit the "task exiting" window.
     for (int i = 0; i < 50; ++i) {
@@ -434,13 +448,10 @@ class SpillTracker {
 };
 
 TEST_P(StreamingMemoryReserveOrWait, DoesNotSpillBeforeProgressTimeout) {
-    MemoryReserveOrWait mrow{
-        // Keep the timeout far away so the test exercises ordinary admission polling.
-        config::Options({{"memory_reserve_timeout", config::OptionValue("1 min")}}),
-        mem_type(),
-        ctx->executor(),
-        ctx->br()
-    };
+    // Keep the timeout far away so the test exercises ordinary admission polling.
+    auto& mrow = use_options(
+        config::Options({{"memory_reserve_timeout", config::OptionValue("1 min")}})
+    );
 
     // An outstanding reservation consumes all available memory. Before the fix, the
     // ordinary admission loop calls this spill function to unblock the waiter.
@@ -458,10 +469,9 @@ TEST_P(StreamingMemoryReserveOrWait, DoesNotSpillBeforeProgressTimeout) {
     }(mrow));
     actors.push_back(
         [](MemoryReserveOrWait& waiter, SpillTracker const& spills) -> Actor {
-            // The counter increments before each yield. Reaching two iterations proves
-            // the first no-fit admission pass completed without relying on wall-clock
-            // sleeps or a scheduling deadline.
-            while (waiter.periodic_memory_check_counter() < 2) {
+            // Wait until the request is queued and the memory check has handled it,
+            // so the no-fit admission pass completed without wall-clock sleeps.
+            while (waiter.size() < 1 || !waiter.idle()) {
                 co_await waiter.executor()->yield();
             }
             EXPECT_TRUE(spills.amounts().empty());
@@ -472,13 +482,10 @@ TEST_P(StreamingMemoryReserveOrWait, DoesNotSpillBeforeProgressTimeout) {
 }
 
 TEST_P(StreamingMemoryReserveOrWait, ProgressTimeoutReturnsWithoutSpilling) {
-    MemoryReserveOrWait mrow{
-        // Short timeout, the waiter can only make progress via the timeout path.
-        config::Options({{"memory_reserve_timeout", config::OptionValue("100ms")}}),
-        mem_type(),
-        ctx->executor(),
-        ctx->br()
-    };
+    // Short timeout, the waiter can only make progress via the timeout path.
+    auto& mrow = use_options(
+        config::Options({{"memory_reserve_timeout", config::OptionValue("100ms")}})
+    );
 
     // A timeout must preserve its bounded-progress contract by handing back a
     // zero-size reservation. It must not evict queued device data merely to turn
@@ -495,12 +502,9 @@ TEST_P(StreamingMemoryReserveOrWait, ProgressTimeoutReturnsWithoutSpilling) {
 }
 
 TEST_P(StreamingMemoryReserveOrWait, NoSpillWhenMemoryIsAvailable) {
-    MemoryReserveOrWait mrow{
-        config::Options({{"memory_reserve_timeout", config::OptionValue("1 min")}}),
-        mem_type(),
-        ctx->executor(),
-        ctx->br()
-    };
+    auto& mrow = use_options(
+        config::Options({{"memory_reserve_timeout", config::OptionValue("1 min")}})
+    );
 
     SpillTracker spills{
         br.get(), /* available = */ 1024, /* spillable = */ 0, mem_type()
@@ -516,39 +520,33 @@ TEST_P(StreamingMemoryReserveOrWait, NoSpillWhenMemoryIsAvailable) {
 
 TEST_P(StreamingMemoryReserveOrWait, OverbookOnTimeoutReportsOverbookingBytes) {
     // Start with no available memory so the request cannot be satisfied normally.
+    // Use a very small timeout to trigger timeout immediately.
+    auto& mrow = use_options(
+        config::Options({{"memory_reserve_timeout", config::OptionValue("1ns")}})
+    );
     set_mem_avail(0);
 
-    coro::sync_wait([](std::shared_ptr<Context> ctx) -> Actor {
-        MemoryReserveOrWait mrow{
-            // Use a very small timeout to trigger timeout immediately.
-            config::Options({{"memory_reserve_timeout", config::OptionValue("1ns")}}),
-            mem_type(),
-            ctx->executor(),
-            ctx->br()
-        };
+    coro::sync_wait([](MemoryReserveOrWait& mrow) -> Actor {
         auto [res, overbooked_bytes] = co_await mrow.reserve_or_wait_or_overbook(10, 0);
         EXPECT_EQ(res.size(), 10);
         EXPECT_EQ(overbooked_bytes, 10);
-    }(ctx));
+    }(mrow));
 }
 
 TEST_P(StreamingMemoryReserveOrWait, FailOnTimeoutThrowsOverflowError) {
     // Start with no available memory so the request cannot be satisfied.
+    // Use a very small timeout to trigger timeout immediately.
+    auto& mrow = use_options(
+        config::Options({{"memory_reserve_timeout", config::OptionValue("1ns")}})
+    );
     set_mem_avail(0);
 
-    coro::sync_wait([](std::shared_ptr<Context> ctx) -> Actor {
-        MemoryReserveOrWait mrow{
-            // Use a very small timeout to trigger timeout immediately.
-            config::Options({{"memory_reserve_timeout", config::OptionValue("1ns")}}),
-            mem_type(),
-            ctx->executor(),
-            ctx->br()
-        };
+    coro::sync_wait([](MemoryReserveOrWait& mrow) -> Actor {
         EXPECT_THROW(
             std::ignore = co_await mrow.reserve_or_wait_or_fail(10, 0),
             rapidsmpf::reservation_error
         );
-    }(ctx));
+    }(mrow));
 }
 
 TEST_P(StreamingMemoryReserveOrWait, ReserveMemoryHelperWithOverbookingEnabled) {
@@ -615,9 +613,9 @@ TEST_P(StreamingMemoryReserveOrWait, ReserveMemoryHelperDefaultOverbookingEnable
         {{"memory_reserve_timeout", config::OptionValue("1ns")},
          {"allow_overbooking_by_default", config::OptionValue("true")}}
     };
-    auto ctx_with_overbook = std::make_shared<Context>(
-        options, GlobalEnvironment->comm_->logger(), ctx->executor(), ctx->br()
-    );
+    // Its memory reservation instances must be the only ones on its buffer resource.
+    std::ignore = use_options(options);
+    auto ctx_with_overbook = ctx;
 
     coro::sync_wait([](std::shared_ptr<Context> ctx) -> Actor {
         // Request should succeed because default is to allow overbooking.
@@ -642,9 +640,9 @@ TEST_P(StreamingMemoryReserveOrWait, ReserveMemoryHelperDefaultOverbookingDisabl
         {{"memory_reserve_timeout", config::OptionValue("1ns")},
          {"allow_overbooking_by_default", config::OptionValue("false")}}
     };
-    auto ctx_with_no_overbook = std::make_shared<Context>(
-        options, GlobalEnvironment->comm_->logger(), ctx->executor(), ctx->br()
-    );
+    // Its memory reservation instances must be the only ones on its buffer resource.
+    std::ignore = use_options(options);
+    auto ctx_with_no_overbook = ctx;
 
     coro::sync_wait([](std::shared_ptr<Context> ctx) -> Actor {
         // Request should fail because default is to disallow overbooking.
@@ -676,12 +674,12 @@ TEST_P(StreamingMemoryReserveOrWait, InvalidTimeoutLeavesNoSpillFunction) {
 
 TEST_P(StreamingMemoryReserveOrWait, StatisticsRecordWaitAvoided) {
     auto [br_stats, stats] = make_br_with_stats(/* limit = */ 1024);
-    MemoryReserveOrWait mrow{
+    auto mrow_ctx = context_on(
         config::Options({{"memory_reserve_timeout", config::OptionValue("1 min")}}),
-        mem_type(),
-        ctx->executor(),
-        br_stats
-    };
+        br_stats,
+        GetParam().num_threads
+    );
+    auto& mrow = *mrow_ctx->memory(mem_type());
 
     std::vector<Actor> actors;
     actors.push_back(waiter(mrow, 10, 0, 10));
@@ -701,13 +699,13 @@ TEST_P(StreamingMemoryReserveOrWait, StatisticsRecordWaitAvoided) {
 TEST_P(StreamingMemoryReserveOrWait, StatisticsRecordWaitSatisfied) {
     // No memory initially, so the request must queue rather than take the fast path.
     auto [br_stats, stats] = make_br_with_stats(/* limit = */ 0);
-    MemoryReserveOrWait mrow{
-        // Keep the timeout far away so only ordinary admission can complete this.
+    // Keep the timeout far away so only ordinary admission can complete this.
+    auto mrow_ctx = context_on(
         config::Options({{"memory_reserve_timeout", config::OptionValue("1 min")}}),
-        mem_type(),
-        ctx->executor(),
-        br_stats
-    };
+        br_stats,
+        GetParam().num_threads
+    );
+    auto& mrow = *mrow_ctx->memory(mem_type());
 
     std::vector<Actor> actors;
     actors.push_back(waiter(mrow, 10, 0, 10));
@@ -738,12 +736,12 @@ TEST_P(StreamingMemoryReserveOrWait, StatisticsRecordWaitSatisfied) {
 TEST_P(StreamingMemoryReserveOrWait, StatisticsRecordWaitTimeout) {
     // No memory, and none is ever released, so only the timeout path can complete it.
     auto [br_stats, stats] = make_br_with_stats(/* limit = */ 0);
-    MemoryReserveOrWait mrow{
+    auto mrow_ctx = context_on(
         config::Options({{"memory_reserve_timeout", config::OptionValue("100ms")}}),
-        mem_type(),
-        ctx->executor(),
-        br_stats
-    };
+        br_stats,
+        GetParam().num_threads
+    );
+    auto& mrow = *mrow_ctx->memory(mem_type());
 
     std::vector<Actor> actors;
     actors.push_back(waiter(mrow, 10, 0, 0));  // zero-size reservation
@@ -763,13 +761,13 @@ TEST_P(StreamingMemoryReserveOrWait, StatisticsRecordWaitTimeout) {
 
 TEST_P(StreamingMemoryReserveOrWait, StatisticsRecordOverbooking) {
     auto [br_stats, stats] = make_br_with_stats(/* limit = */ 0);
-    MemoryReserveOrWait mrow{
-        // A tiny timeout so the request reaches the overbooking fallback at once.
+    // A tiny timeout so the request reaches the overbooking fallback at once.
+    auto mrow_ctx = context_on(
         config::Options({{"memory_reserve_timeout", config::OptionValue("1ns")}}),
-        mem_type(),
-        ctx->executor(),
-        br_stats
-    };
+        br_stats,
+        GetParam().num_threads
+    );
+    auto& mrow = *mrow_ctx->memory(mem_type());
 
     coro::sync_wait([](MemoryReserveOrWait& mrow) -> Actor {
         // Both reservations are held for the duration, so the second one overbooks on
@@ -799,12 +797,9 @@ TEST_P(StreamingMemoryReserveOrWait, StatisticsDisabledRecordsNothing) {
     auto stats = ctx->br()->statistics();
     ASSERT_FALSE(stats->enabled());
 
-    MemoryReserveOrWait mrow{
-        config::Options({{"memory_reserve_timeout", config::OptionValue("1 min")}}),
-        mem_type(),
-        ctx->executor(),
-        ctx->br()
-    };
+    auto& mrow = use_options(
+        config::Options({{"memory_reserve_timeout", config::OptionValue("1 min")}})
+    );
     set_mem_avail(1024);
 
     std::vector<Actor> actors;
@@ -933,26 +928,25 @@ class BlockingSpill {
     int released_{0};
 };
 
-/// @brief Yield until the admission loop has completed a full pass from now.
+/// @brief Yield until the memory check has acted on everything that happened so far.
 ///
-/// The loop counts an iteration before yielding and checks the deadline after, so the
-/// count advancing by two means one whole pass has run. Returns early once nothing is
-/// pending, since the loop then stops counting, so a request answered early fails the
-/// test rather than hanging it.
+/// Changes to memory availability fire the memory hook before they return, and a spill
+/// bumps its generation before it fires the hook, so once this returns the memory check
+/// has seen them. Returns early once nothing is pending, so a request answered early
+/// fails the test rather than hanging it.
 Actor until_checked_again(MemoryReserveOrWait& w) {
-    auto const count = w.periodic_memory_check_counter();
-    while (w.size() > 0 && w.periodic_memory_check_counter() < count + 2) {
+    while (w.size() > 0 && !w.idle()) {
         co_await w.executor()->yield();
     }
 }
 
-/// @brief Yield until the admission loop has checked a queued request past its deadline.
+/// @brief Yield until the memory check has checked a queued request past its deadline.
 ///
 /// Elapsed time is only ever a lower bound, so being descheduled can delay this but
 /// never cut it short.
 Actor until_checked_past_deadline(MemoryReserveOrWait& w) {
-    // Once the loop has run, the request is queued and its deadline is set.
-    while (w.periodic_memory_check_counter() < 1) {
+    // Once the first pass has run, the request is queued and its window has started.
+    while (w.size() < 1 || !w.idle()) {
         co_await w.executor()->yield();
     }
     auto const queued = Clock::now();
@@ -966,12 +960,12 @@ Actor until_checked_past_deadline(MemoryReserveOrWait& w) {
 
 TEST_P(StreamingMemoryReserveOrWait, SpillInFlightExtendsThePastDueDeadline) {
     auto [br_stats, stats] = make_br_with_stats(/* limit = */ 0);
-    MemoryReserveOrWait mrow{
+    auto mrow_ctx = context_on(
         config::Options({{"memory_reserve_timeout", config::OptionValue("200ms")}}),
-        mem_type(),
-        ctx->executor(),
-        br_stats
-    };
+        br_stats,
+        GetParam().num_threads
+    );
+    auto& mrow = *mrow_ctx->memory(mem_type());
 
     // A spill is running and will free exactly what the waiter needs.
     BlockingSpill spill{br_stats.get(), /* frees = */ 10, mem_type()};
@@ -1005,12 +999,12 @@ TEST_P(StreamingMemoryReserveOrWait, SpillInFlightExtendsThePastDueDeadline) {
 
 TEST_P(StreamingMemoryReserveOrWait, NoExtensionWhenNothingIsSpilling) {
     auto [br_stats, stats] = make_br_with_stats(/* limit = */ 0);
-    MemoryReserveOrWait mrow{
+    auto mrow_ctx = context_on(
         config::Options({{"memory_reserve_timeout", config::OptionValue("10ms")}}),
-        mem_type(),
-        ctx->executor(),
-        br_stats
-    };
+        br_stats,
+        GetParam().num_threads
+    );
+    auto& mrow = *mrow_ctx->memory(mem_type());
 
     std::vector<Actor> actors;
     actors.push_back(waiter(mrow, 10, 0, 0));
@@ -1045,9 +1039,9 @@ TEST_P(StreamingMemoryReserveOrWait, SpillOnTimeoutAdmitsTheRequest) {
     auto [br_stats, stats] =
         make_br_with_stats(/* limit = */ 0,
                            /* periodic_spill_check = */ std::chrono::hours{1});
-    MemoryReserveOrWait mrow{
-        spill_on_timeout_options("100ms"), mem_type(), ctx->executor(), br_stats
-    };
+    auto mrow_ctx =
+        context_on(spill_on_timeout_options("100ms"), br_stats, GetParam().num_threads);
+    auto& mrow = *mrow_ctx->memory(mem_type());
     SpillTracker spills{
         br_stats.get(), /* available = */ 0, /* spillable = */ 10, mem_type()
     };
@@ -1078,9 +1072,9 @@ TEST_P(
     auto [br_stats, stats] =
         make_br_with_stats(/* limit = */ 0,
                            /* periodic_spill_check = */ std::chrono::hours{1});
-    MemoryReserveOrWait mrow{
-        spill_on_timeout_options("10ms"), mem_type(), ctx->executor(), br_stats
-    };
+    auto mrow_ctx =
+        context_on(spill_on_timeout_options("10ms"), br_stats, GetParam().num_threads);
+    auto& mrow = *mrow_ctx->memory(mem_type());
     // Nothing to spill.
     SpillTracker spills{
         br_stats.get(), /* available = */ 0, /* spillable = */ 0, mem_type()
@@ -1099,9 +1093,9 @@ TEST_P(
 TEST_P(StreamingMemoryReserveOrWait, SpillOnTimeoutWithoutSpillThreadForcesProgress) {
     // No periodic spill thread, so the request for room is not recorded.
     auto [br_stats, stats] = make_br_with_stats(/* limit = */ 0);
-    MemoryReserveOrWait mrow{
-        spill_on_timeout_options("10ms"), mem_type(), ctx->executor(), br_stats
-    };
+    auto mrow_ctx =
+        context_on(spill_on_timeout_options("10ms"), br_stats, GetParam().num_threads);
+    auto& mrow = *mrow_ctx->memory(mem_type());
 
     std::vector<Actor> actors;
     actors.push_back(waiter(mrow, 10, 0, 0));
@@ -1121,12 +1115,12 @@ TEST_P(StreamingMemoryReserveOrWait, AnUnproductiveSpillEndsTheExtensionForGood)
     }
 
     auto [br_stats, stats] = make_br_with_stats(/* limit = */ 0);
-    MemoryReserveOrWait mrow{
+    auto mrow_ctx = context_on(
         config::Options({{"memory_reserve_timeout", config::OptionValue("200ms")}}),
-        mem_type(),
-        ctx->executor(),
-        br_stats
-    };
+        br_stats,
+        GetParam().num_threads
+    );
+    auto& mrow = *mrow_ctx->memory(mem_type());
 
     // Spills that free nothing, each held open until the test releases it.
     BlockingSpill spill{br_stats.get(), /* frees = */ 0, mem_type()};
@@ -1161,9 +1155,9 @@ TEST_P(StreamingMemoryReserveOrWait, SpillOnTimeoutOutlastsAnUnproductiveSpill) 
     auto [br_stats, stats] =
         make_br_with_stats(/* limit = */ 0,
                            /* periodic_spill_check = */ std::chrono::hours{1});
-    MemoryReserveOrWait mrow{
-        spill_on_timeout_options("100ms"), mem_type(), ctx->executor(), br_stats
-    };
+    auto mrow_ctx =
+        context_on(spill_on_timeout_options("100ms"), br_stats, GetParam().num_threads);
+    auto& mrow = *mrow_ctx->memory(mem_type());
 
     // An unrelated spill is in flight and will free nothing. The timeout's round runs
     // after it, since spills run one at a time.
@@ -1221,12 +1215,12 @@ TEST_F(StreamingMemoryReserveOrWaitCrossType, SpillOfAnotherMemoryTypeDoesNotExt
         std::make_shared<StreamPool>(16),
         stats
     );
-    MemoryReserveOrWait mrow{
+    auto mrow_ctx = context_on(
         config::Options({{"memory_reserve_timeout", config::OptionValue("10ms")}}),
-        MemoryType::HOST,
-        ctx->executor(),
-        br_stats
-    };
+        br_stats,
+        1
+    );
+    auto& mrow = *mrow_ctx->memory(MemoryType::HOST);
 
     // A device spill is running and never finishes. It frees no host memory, it only
     // moves data into it, so a host request has nothing to wait for.
@@ -1249,12 +1243,12 @@ TEST_F(StreamingMemoryReserveOrWaitCrossType, SpillOfAnotherMemoryTypeDoesNotExt
 
 TEST_P(StreamingMemoryReserveOrWait, AdmitsDuringAnExtensionOnceMemoryIsReleased) {
     auto [br_stats, stats] = make_br_with_stats(/* limit = */ 0);
-    MemoryReserveOrWait mrow{
+    auto mrow_ctx = context_on(
         config::Options({{"memory_reserve_timeout", config::OptionValue("200ms")}}),
-        mem_type(),
-        ctx->executor(),
-        br_stats
-    };
+        br_stats,
+        GetParam().num_threads
+    );
+    auto& mrow = *mrow_ctx->memory(mem_type());
 
     // A spill that is held for the whole test, so the request extends and keeps
     // extending on it.
@@ -1293,12 +1287,12 @@ TEST_P(StreamingMemoryReserveOrWait, SpillProgressCountsWhileStillOverbooked) {
     }
 
     auto br_stats = make_br_with_stats(/* limit = */ 0).br;
-    MemoryReserveOrWait mrow{
+    auto mrow_ctx = context_on(
         config::Options({{"memory_reserve_timeout", config::OptionValue("200ms")}}),
-        mem_type(),
-        ctx->executor(),
-        br_stats
-    };
+        br_stats,
+        GetParam().num_threads
+    );
+    auto& mrow = *mrow_ctx->memory(mem_type());
 
     // Each spill frees 60 bytes. Another caller has overbooked by 100, so the first
     // spill leaves availability at -40, progress that is still below zero, and only the
@@ -1323,4 +1317,157 @@ TEST_P(StreamingMemoryReserveOrWait, SpillProgressCountsWhileStillOverbooked) {
     if (stalled) {
         GTEST_SKIP() << "The run stalled until the spill wait cap, nothing to check";
     }
+}
+
+namespace {
+
+/// @brief Options with a timeout far away, so only the memory hook and new requests
+/// wake the memory check. A missing hook then shows up as a request that never
+/// completes.
+config::Options event_only_options(std::string const& spill_after = "disabled") {
+    return config::Options(
+        {{"memory_reserve_timeout", config::OptionValue("1h")},
+         {"memory_reserve_spill_after", config::OptionValue(spill_after)}}
+    );
+}
+
+/// @brief Wait, on the calling thread, until @p mrow has a request queued and the memory
+/// check has handled it.
+void wait_until_queued(MemoryReserveOrWait const& mrow) {
+    while (mrow.size() < 1 || !mrow.idle()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+}  // namespace
+
+TEST_P(StreamingMemoryReserveOrWait, MemoryCheckDoesNotSpinWhileNothingChanges) {
+    auto& mrow = use_options(event_only_options());
+    set_mem_avail(0);
+
+    std::vector<Actor> actors;
+    actors.push_back(waiter(mrow, 10, 0, 10));
+    std::thread thd(run_actor_network, std::move(actors));
+    wait_until_queued(mrow);
+
+    // Nothing changes for a while: the memory check must not run any passes.
+    auto const passes = mrow.periodic_memory_check_counter();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_EQ(mrow.periodic_memory_check_counter(), passes);
+    EXPECT_EQ(mrow.size(), 1u);
+
+    set_mem_avail(10);
+    thd.join();
+}
+
+TEST_P(StreamingMemoryReserveOrWait, AdmitsWhenMemoryIsFreed) {
+    auto& mrow = use_options(event_only_options());
+
+    // Fill the memory type with a real allocation, which the test frees later.
+    auto [res, _] = br->reserve(mem_type(), 10, AllowOverbooking::YES);
+    auto buffer = br->make_buffer(10, stream, res);
+    set_mem_avail(allocated(*br, mem_type()));
+    ASSERT_EQ(get_mem_avail(), 0);
+
+    std::vector<Actor> actors;
+    actors.push_back(waiter(mrow, 10, 0, 10));
+    std::thread thd(run_actor_network, std::move(actors));
+    wait_until_queued(mrow);
+
+    // Only the deallocation hook can wake the memory check: the timeout is an hour.
+    buffer.reset();
+    thd.join();
+}
+
+TEST_P(StreamingMemoryReserveOrWait, AdmitsWhenAReservationIsReleased) {
+    auto& mrow = use_options(event_only_options());
+    set_mem_avail(10);
+    auto [outstanding, _] = br->reserve(mem_type(), 10, AllowOverbooking::NO);
+    ASSERT_EQ(outstanding.size(), 10);
+
+    std::vector<Actor> actors;
+    actors.push_back(waiter(mrow, 10, 0, 10));
+    std::thread thd(run_actor_network, std::move(actors));
+    wait_until_queued(mrow);
+
+    // Released without being allocated, so no deallocation: only the release fires.
+    outstanding.clear();
+    thd.join();
+}
+
+TEST_P(StreamingMemoryReserveOrWait, AdmitsWhenTheLimitIsRaised) {
+    auto& mrow = use_options(event_only_options());
+    set_mem_avail(0);
+
+    std::vector<Actor> actors;
+    actors.push_back(waiter(mrow, 10, 0, 10));
+    std::thread thd(run_actor_network, std::move(actors));
+    wait_until_queued(mrow);
+
+    set_mem_avail(10);
+    thd.join();
+}
+
+TEST_P(StreamingMemoryReserveOrWait, SpillAfterZeroSpillsRightAway) {
+    // The fixture's periodic spill thread handles the request for room. The memory type
+    // is exactly at its limit, so the periodic spill alone would never act.
+    auto& mrow = use_options(event_only_options(/* spill_after = */ "0s"));
+    SpillTracker spills{br.get(), /* available = */ 0, /* spillable = */ 10, mem_type()};
+
+    // Admitted long before the one hour timeout, by the spill it asked for.
+    std::vector<Actor> actors;
+    actors.push_back(waiter(mrow, 10, 0, 10));
+    run_actor_network(std::move(actors));
+    EXPECT_EQ(spills.amounts(), std::vector<std::size_t>{10});
+}
+
+TEST_P(StreamingMemoryReserveOrWait, SpillAfterArgumentOverridesTheOption) {
+    auto& mrow = use_options(event_only_options());
+    SpillTracker spills{br.get(), /* available = */ 0, /* spillable = */ 10, mem_type()};
+
+    std::vector<Actor> actors;
+    actors.push_back([](MemoryReserveOrWait& mrow) -> Actor {
+        auto res = co_await mrow.reserve_or_wait(10, 0, {}, Duration{0});
+        EXPECT_EQ(res.size(), 10u);
+    }(mrow));
+    run_actor_network(std::move(actors));
+    EXPECT_EQ(spills.amounts(), std::vector<std::size_t>{10});
+}
+
+TEST_P(StreamingMemoryReserveOrWait, OneInstancePerMemoryType) {
+    // The context already waits on every memory type of its buffer resource.
+    EXPECT_THROW(
+        (MemoryReserveOrWait{event_only_options(), mem_type(), ctx->executor(), br}),
+        std::logic_error
+    );
+    // Other buffer resources are unaffected.
+    auto other = BufferResource::create(
+        mr_cuda,
+        pinned_properties(mem_type()),
+        {{mem_type(), 0}},
+        std::nullopt,
+        std::make_shared<StreamPool>(1)
+    );
+    EXPECT_NO_THROW(
+        (MemoryReserveOrWait{event_only_options(), mem_type(), ctx->executor(), other})
+    );
+}
+
+TEST_P(StreamingMemoryReserveOrWait, ContextShutdownCancelsWaitingRequests) {
+    auto& mrow = use_options(event_only_options());
+    set_mem_avail(0);
+
+    std::vector<Actor> actors;
+    actors.push_back([](MemoryReserveOrWait& mrow) -> Actor {
+        EXPECT_THROW(
+            std::ignore = co_await mrow.reserve_or_wait(10, 0), std::runtime_error
+        );
+    }(mrow));
+    std::thread thd(run_actor_network, std::move(actors));
+    wait_until_queued(mrow);
+
+    // Shuts down the memory checks before the executor, so the waiter resumes and
+    // throws instead of hanging.
+    ctx->shutdown();
+    thd.join();
 }

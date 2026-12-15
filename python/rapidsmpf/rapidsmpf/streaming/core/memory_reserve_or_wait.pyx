@@ -269,18 +269,22 @@ cdef class MemoryReserveOrWait:
     with backpressure. Callers submit reservation requests via :meth:`reserve_or_wait`,
     which suspends until sufficient memory becomes available or progress must be forced.
 
-    A background task is spawned on demand to periodically check available memory and
-    fulfill pending requests. If no reservation request can be satisfied within the
-    timeout specified by the ``"memory_reserve_timeout"`` option, the scheduler
-    forces progress by selecting the smallest pending request and attempting to reserve
-    memory for it. This attempt may result in an empty reservation if the request still
-    cannot be satisfied.
+    A background task is spawned on demand to fulfill pending requests. It does not
+    poll: a memory hook on the buffer resource wakes it when memory of its type is
+    freed or released, or its limit changes, and a side timer wakes it at the next
+    deadline. So there is at most one instance per buffer resource and memory type,
+    normally the one :meth:`Context.memory` returns. If no reservation request can be
+    satisfied within the timeout specified by the ``"memory_reserve_timeout"``
+    option, the scheduler forces progress by selecting the smallest pending request
+    and attempting to reserve memory for it. This attempt may result in an empty
+    reservation if the request still cannot be satisfied.
 
-    If the ``"memory_reserve_spill_on_timeout"`` option is true, a timeout first asks
-    the periodic spill thread for room for the smallest pending request and keeps
-    waiting until the spill thread has handled that request. Progress is forced if the
-    smallest pending request still doesn't fit, or after the same cap as for any spill
-    in flight.
+    If the ``"memory_reserve_spill_after"`` option is set, a request that has waited
+    that long asks the periodic spill thread for room for the smallest pending request
+    and keeps waiting until the spill thread has handled that request
+    (``"memory_reserve_spill_on_timeout"`` is a deprecated way of setting it to the
+    timeout). Progress is forced if the smallest pending request still doesn't fit, or
+    after the same cap as for any spill in flight.
 
     The timeout provides a global progress guarantee and does not apply to a specific
     reservation request. Instead, it bounds how long the system may go without
@@ -290,8 +294,8 @@ cdef class MemoryReserveOrWait:
     ----------
     options
         Configuration options. The option ``"memory_reserve_timeout"`` controls the
-        global progress timeout, and ``"memory_reserve_spill_on_timeout"`` whether a
-        timeout first asks for a spill.
+        global progress timeout, and ``"memory_reserve_spill_after"`` when a waiting
+        request asks for a spill.
     mem_type
         The memory type for which reservations are requested.
     ctx
@@ -301,7 +305,9 @@ cdef class MemoryReserveOrWait:
     Raises
     ------
     RuntimeError
-        If shutdown occurs before a reservation request can be processed.
+        If another instance already waits on ``mem_type`` of the context's buffer
+        resource (the context's own instance does), or if shutdown occurs before a
+        reservation request can be processed.
     """
     def __init__(
         self, Options options not None, MemoryType mem_type, Context ctx not None

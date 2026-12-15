@@ -56,6 +56,9 @@ BufferResource::BufferResource(
       allow_overbooking_by_default_{allow_overbooking_by_default},
       max_reservation_events_{max_reservation_events},
       max_spill_events_{max_spill_events} {
+    for (auto const mem_type : MEMORY_TYPES) {
+        memory_hooks_[mem_type] = std::make_shared<MemoryHook>();
+    }
     // Default every limit to unlimited, then apply caller overrides.
     for (auto& limit : memory_limits_) {
         limit.store(std::numeric_limits<std::int64_t>::max(), std::memory_order_relaxed);
@@ -126,6 +129,14 @@ std::shared_ptr<BufferResource> BufferResource::create(
     // `resource_ref` returned by `device_mr()`/`host_mr()`/`pinned_mr()` to an
     // owning `cuda::mr::any_resource`, the copy promotes the weak reference to a
     // strong one and keeps this `BufferResource` alive.
+    // Likewise, wire the memory hooks before anything else can use the resources, so
+    // every deallocation fires the hook of its memory type.
+    br->owning_mr_.get().set_memory_hook(br->memory_hooks_[MemoryType::DEVICE]);
+    br->host_mr_.get().set_memory_hook(br->memory_hooks_[MemoryType::HOST]);
+    if (br->pinned_mr_.has_value()) {
+        br->pinned_mr_->get().set_memory_hook(br->memory_hooks_[MemoryType::PINNED_HOST]);
+    }
+
     auto const weak = br->weak_from_this();
     br->owning_mr_.set_backref(weak);
     br->host_mr_.set_backref(weak);
@@ -204,6 +215,18 @@ void BufferResource::set_memory_limit(MemoryType mem_type, std::int64_t limit) n
     memory_limits_[static_cast<std::size_t>(mem_type)].store(
         limit, std::memory_order_release
     );
+    fire_memory_hook(mem_type);
+}
+
+std::shared_ptr<MemoryHook> BufferResource::attach_memory_hook(
+    MemoryType mem_type, std::function<void()> callback
+) {
+    memory_hooks_[mem_type]->attach(std::move(callback));
+    return memory_hooks_[mem_type];
+}
+
+void BufferResource::fire_memory_hook(MemoryType mem_type) noexcept {
+    memory_hooks_[mem_type]->fire();
 }
 
 rmm::device_async_resource_ref BufferResource::device_mr() noexcept {
@@ -331,6 +354,12 @@ MemoryReservation BufferResource::reserve_device_memory_and_spill(
 }
 
 std::size_t BufferResource::release(MemoryReservation& reservation, std::size_t size) {
+    return release(reservation, size, true);
+}
+
+std::size_t BufferResource::release(
+    MemoryReservation& reservation, std::size_t size, bool fire_hook
+) {
     std::size_t remaining;
     auto const observed_session = reservation.observed_session_;
     {
@@ -354,6 +383,10 @@ std::size_t BufferResource::release(MemoryReservation& reservation, std::size_t 
             observed_session
         );
     }
+    // After the lock is released, so the hook never runs under it.
+    if (fire_hook && size > 0) {
+        fire_memory_hook(reservation.mem_type_);
+    }
     return remaining;
 }
 
@@ -364,7 +397,8 @@ std::unique_ptr<Buffer> BufferResource::make_buffer(
         stream != cuda::invalid_stream, "stream must be valid", std::invalid_argument
     );
     auto ret = allocate(size, stream, reservation.mem_type_);
-    release(reservation, size);
+    // The allocation took what is released, so availability doesn't change.
+    release(reservation, size, false);
     return ret;
 }
 
@@ -489,7 +523,8 @@ std::unique_ptr<Buffer> BufferResource::move(
     // and before it changes anything. Nothing after it throws. Releasing the source gives
     // its capacity back. `buffer_copy` has made the source's stream wait for the copy, so
     // destroying it here is safe.
-    release(reservation, nbytes);
+    // The new buffer took what is released, so availability doesn't change.
+    release(reservation, nbytes, false);
     auto source_token = std::move(buffer->spill_track_token_);
     buffer.reset();
     bool const closes_spill =

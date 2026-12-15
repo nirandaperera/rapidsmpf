@@ -30,6 +30,7 @@
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/host_memory_resource.hpp>
 #include <rapidsmpf/memory/memory_events.hpp>
+#include <rapidsmpf/memory/memory_hook.hpp>
 #include <rapidsmpf/memory/memory_reservation.hpp>
 #include <rapidsmpf/memory/memory_type.hpp>
 #include <rapidsmpf/memory/pinned_memory_resource.hpp>
@@ -802,6 +803,29 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
     SpillManager& spill_manager();
 
     /**
+     * @brief Attach a hook called when the memory available for reservation of
+     * @p mem_type may have gone up.
+     *
+     * The callback is called, while armed (see `MemoryHook::arm()`), after memory of
+     * @p mem_type is deallocated, a reservation of it is released without being turned
+     * into an allocation, its limit changes, or a spill of it completes. It is called on
+     * the thread making the change, with no lock of this buffer resource held, so it
+     * must be cheap, must not block, and must not allocate or free memory of this
+     * buffer resource.
+     *
+     * At most one hook per memory type. `streaming::MemoryReserveOrWait` attaches one.
+     *
+     * @param mem_type The memory type.
+     * @param callback The callback.
+     * @return The memory hook of @p mem_type, to arm it and to detach the callback with.
+     *
+     * @throws std::logic_error if a callback is already attached for @p mem_type.
+     */
+    [[nodiscard]] std::shared_ptr<MemoryHook> attach_memory_hook(
+        MemoryType mem_type, std::function<void()> callback
+    );
+
+    /**
      * @brief Gets a shared pointer to the statistics associated with this buffer
      * resource.
      *
@@ -882,6 +906,26 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
         std::size_t size, cuda::stream_ref stream, MemoryType mem_type
     );
 
+    /**
+     * @brief `release()`, optionally without firing the memory hook.
+     *
+     * @param reservation The reservation to release.
+     * @param size The size to consume in bytes.
+     * @param fire_hook Whether to fire the memory hook. Pass false when the released
+     * amount has just been allocated, since availability does not change then.
+     * @return The remaining size of the reservation.
+     */
+    std::size_t release(MemoryReservation& reservation, std::size_t size, bool fire_hook);
+
+    friend class SpillManager;
+
+    /**
+     * @brief Fire the memory hook of @p mem_type, see `attach_memory_hook()`.
+     *
+     * @param mem_type The memory type.
+     */
+    void fire_memory_hook(MemoryType mem_type) noexcept;
+
     std::uint64_t record_reservation_event(
         ReservationContext reservation_context,
         MemoryType memory_type,
@@ -908,6 +952,8 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
     );
 
     mutable std::mutex mutex_;
+    /// Shared with the memory resources, which fire them on deallocation.
+    PerMemoryType<std::shared_ptr<MemoryHook>> memory_hooks_;
     RmmResourceAdaptor owning_mr_;
     std::optional<PinnedMemoryResource> pinned_mr_;
     HostMemoryResource host_mr_;

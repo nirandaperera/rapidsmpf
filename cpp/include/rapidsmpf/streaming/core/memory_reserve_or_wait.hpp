@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -12,6 +13,7 @@
 #include <string>
 #include <string_view>
 
+#include <coro/event.hpp>
 #include <coro/task.hpp>
 
 #include <rapidsmpf/config.hpp>
@@ -36,10 +38,15 @@ class Context;
  * progress must be forced.
  *
  * While requests are pending and none of them fit into the available memory,
- * they wait for a reservation release or for the progress timeout. By default the
- * timeout path attempts a reservation without spilling queued data. With the
- * `"memory_reserve_spill_on_timeout"` option, it first asks the spill manager for
- * room and waits for that spill.
+ * they wait for memory to be freed or released, or for the progress timeout. Nothing
+ * polls meanwhile: the instance attaches a memory hook to its buffer resource (see
+ * `BufferResource::attach_memory_hook()`) that wakes the waiting requests, and a side
+ * timer covers the deadlines. So there is at most one instance per buffer resource and
+ * memory type, normally the one `Context::memory()` returns.
+ *
+ * By default the timeout path attempts a reservation without spilling queued data.
+ * With the `"memory_reserve_spill_after"` option, or the `spill_after` argument, a
+ * request that has waited that long first asks the spill manager for room.
  */
 class MemoryReserveOrWait {
   public:
@@ -64,17 +71,21 @@ class MemoryReserveOrWait {
      * memory for it. This attempt may result in an empty reservation if the request
      * still cannot be satisfied.
      *
-     * If the `"memory_reserve_spill_on_timeout"` key in @p options is true, a timeout
-     * first asks the periodic spill thread for room for the smallest pending request,
-     * with a `SpillManager::HeadroomRequester`, and keeps waiting while that request is
-     * pending. Progress is forced if the smallest pending request still doesn't fit once
-     * the spill thread has handled the request, or after the same cap as for any spill in
-     * flight.
+     * The `"memory_reserve_spill_after"` key in @p options sets how long a request
+     * waits before it asks the periodic spill thread for room for the smallest pending
+     * request, with a `SpillManager::HeadroomRequester`, and keeps waiting while that
+     * request is pending. Progress is forced if the smallest pending request still
+     * doesn't fit once the spill thread has handled the request, or after the same cap
+     * as for any spill in flight. Without a periodic spill thread, it spills once per
+     * wait itself. Disabled by default. The deprecated
+     * `"memory_reserve_spill_on_timeout"` key, if true, sets it to the timeout.
      *
      * @param options Configuration options.
      * @param mem_type The memory type for which reservations are requested.
      * @param executor Shared pointer to a coroutine executor.
-     * @param br Buffer resource for memory allocation.*
+     * @param br Buffer resource for memory allocation.
+     *
+     * @throws std::logic_error if another instance waits on @p mem_type of @p br.
      */
     MemoryReserveOrWait(
         config::Options options,
@@ -135,6 +146,9 @@ class MemoryReserveOrWait {
      * reservation is allocated and the dependent operation completes. Smaller
      * values have higher priority.
      * @param reservation_context Opaque telemetry attribution token.
+     * @param spill_after Ask the spill manager for room once the request has waited
+     * this long, e.g. zero for a caller holding memory that nobody else frees while it
+     * waits. `std::nullopt` uses the `"memory_reserve_spill_after"` option.
      * @return A `MemoryReservation` representing the allocated memory, or an empty
      * reservation if progress could not be made.
      *
@@ -144,7 +158,8 @@ class MemoryReserveOrWait {
     coro::task<MemoryReservation> reserve_or_wait(
         std::size_t size,
         std::int64_t net_memory_delta,
-        ReservationContext reservation_context = {}
+        ReservationContext reservation_context = {},
+        std::optional<Duration> spill_after = std::nullopt
     );
 
     /**
@@ -162,6 +177,9 @@ class MemoryReserveOrWait {
      * @param net_memory_delta Heuristic used to prioritize eligible requests. See
      * `reserve_or_wait()` for details and semantics.
      * @param reservation_context Opaque telemetry attribution token.
+     * @param spill_after Ask the spill manager for room once the request has waited
+     * this long, e.g. zero for a caller holding memory that nobody else frees while it
+     * waits. `std::nullopt` uses the `"memory_reserve_spill_after"` option.
      * @return A pair consisting of:
      *   - A `MemoryReservation` representing the allocated memory.
      *   - The number of bytes by which the reservation overbooked the available
@@ -175,7 +193,8 @@ class MemoryReserveOrWait {
     coro::task<std::pair<MemoryReservation, std::size_t>> reserve_or_wait_or_overbook(
         std::size_t size,
         std::int64_t net_memory_delta,
-        ReservationContext reservation_context = {}
+        ReservationContext reservation_context = {},
+        std::optional<Duration> spill_after = std::nullopt
     );
 
     /**
@@ -193,6 +212,9 @@ class MemoryReserveOrWait {
      * @param net_memory_delta Heuristic used to prioritize eligible requests. See
      * `reserve_or_wait()` for details and semantics.
      * @param reservation_context Opaque telemetry attribution token.
+     * @param spill_after Ask the spill manager for room once the request has waited
+     * this long, e.g. zero for a caller holding memory that nobody else frees while it
+     * waits. `std::nullopt` uses the `"memory_reserve_spill_after"` option.
      * @return A `MemoryReservation` representing the allocated memory.
      *
      * @throws rapidsmpf::reservation_error If no progress is possible within the timeout.
@@ -204,7 +226,8 @@ class MemoryReserveOrWait {
     coro::task<MemoryReservation> reserve_or_wait_or_fail(
         std::size_t size,
         std::int64_t net_memory_delta,
-        ReservationContext reservation_context = {}
+        ReservationContext reservation_context = {},
+        std::optional<Duration> spill_after = std::nullopt
     );
 
     /**
@@ -225,6 +248,17 @@ class MemoryReserveOrWait {
      * @return The total number of memory-check iterations executed so far.
      */
     [[nodiscard]] std::size_t periodic_memory_check_counter() const noexcept;
+
+    /**
+     * @brief Whether the memory check has acted on everything that happened so far.
+     *
+     * True when no memory check runs, or when it waits with no wake-up, deadline or
+     * completed spill left to handle. A test can change memory availability, then wait
+     * for this to see the response. For diagnostics and testing.
+     *
+     * @return True if the memory check is idle.
+     */
+    [[nodiscard]] bool idle() const;
 
     /**
      * @brief Get the coroutine executor used by this instance.
@@ -274,6 +308,9 @@ class MemoryReserveOrWait {
 
         /// @brief When the request was submitted, used to measure how long it waited.
         Clock::time_point submitted_at;
+
+        /// @brief Ask for room once waiting this long, `std::nullopt` never asks.
+        std::optional<Duration> spill_after;
 
         /// @brief Ordering by `size` and `sequence_number` (ascending).
         friend bool operator<(Request const& a, Request const& b) {
@@ -328,13 +365,21 @@ class MemoryReserveOrWait {
      */
     void record_stat(std::string_view suffix, double value) const;
 
+    /**
+     * @brief Resume the memory check if it is waiting, on the executor.
+     *
+     * Called by the memory hook, the wake timer, new requests and shutdown, from any
+     * thread. Cheap and non-blocking.
+     */
+    void wake() noexcept;
+
     mutable std::mutex mutex_;
     std::uint64_t sequence_counter{0};
     MemoryType const mem_type_;
     std::shared_ptr<CoroThreadPoolExecutor> executor_;
     std::shared_ptr<BufferResource> br_;
     Duration const timeout_;
-    bool const spill_on_timeout_;
+    std::optional<Duration> const spill_after_;
     std::shared_ptr<Statistics> statistics_;
     std::string const stat_prefix_;
     mutable std::once_flag report_entries_once_;
@@ -342,6 +387,15 @@ class MemoryReserveOrWait {
     std::atomic<std::uint64_t> periodic_memory_check_counter_{0};
     std::optional<coro::task<void>> periodic_memory_check_task_;
     bool periodic_task_running_{false};
+    /// Set to resume the memory check, see `wake()`.
+    coro::event wake_event_;
+    /// For `idle()`: the memory check waits, the spill generation it last saw and its
+    /// next deadline (zero for none).
+    std::atomic<bool> suspended_{false};
+    std::atomic<std::uint64_t> seen_spill_generation_{0};
+    std::atomic<Clock::duration> next_deadline_{Clock::duration::zero()};
+    /// The memory hook of `mem_type_`, detached by the destructor.
+    std::shared_ptr<MemoryHook> hook_;
 };
 
 /**

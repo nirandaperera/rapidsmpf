@@ -59,10 +59,14 @@ SpillManager::SpillManager(
                         failures[mem_type]
                     );
                     if (round.has_value()) {
-                        std::lock_guard const lock(headroom_requests_mutex_);
-                        auto& requests = headroom_requests_[mem_type];
-                        requests.rounds_handled = *round;
-                        requests.last_result = result;
+                        {
+                            std::lock_guard const lock(headroom_requests_mutex_);
+                            auto& requests = headroom_requests_[mem_type];
+                            requests.rounds_handled = *round;
+                            requests.last_result = result;
+                        }
+                        // Wake a waiter whose request is no longer pending.
+                        br_->fire_memory_hook(mem_type);
                     }
                 }
                 // `request_headroom()` resumes the thread also when no spill function
@@ -255,6 +259,8 @@ std::size_t SpillManager::spill_unsafe(
         ~InFlightGuard() {
             self->spill_generation_[mem_type].fetch_add(1, std::memory_order_release);
             self->spills_in_flight_[mem_type].fetch_sub(1, std::memory_order_release);
+            // Wake a waiter judging the spill, also when it freed nothing.
+            self->br_->fire_memory_hook(mem_type);
         }
     };
 

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ def make_context(
 
 def test_memory_is_available() -> None:
     with make_context(dev_limit=1024) as context:
-        mrow = MemoryReserveOrWait(context.options(), MemoryType.DEVICE, context)
+        mrow = context.memory(MemoryType.DEVICE)
 
         @define_actor()
         async def actor(ctx: Context) -> None:
@@ -54,10 +54,10 @@ def test_memory_is_available() -> None:
 
 
 def test_reserve_zero_is_always_available() -> None:
-    with make_context(dev_limit=0) as context:
-        mrow = MemoryReserveOrWait(
-            Options({"memory_reserve_timeout": "10m"}), MemoryType.DEVICE, context
-        )
+    with make_context(
+        dev_limit=0, overwrite_options={"memory_reserve_timeout": "10m"}
+    ) as context:
+        mrow = context.memory(MemoryType.DEVICE)
 
         @define_actor()
         async def actor(ctx: Context) -> None:
@@ -71,10 +71,10 @@ def test_reserve_zero_is_always_available() -> None:
 
 
 def test_timeout() -> None:
-    with make_context(dev_limit=1024) as context:
-        mrow = MemoryReserveOrWait(
-            Options({"memory_reserve_timeout": "1ms"}), MemoryType.DEVICE, context
-        )
+    with make_context(
+        dev_limit=1024, overwrite_options={"memory_reserve_timeout": "1ms"}
+    ) as context:
+        mrow = context.memory(MemoryType.DEVICE)
 
         @define_actor()
         async def actor(ctx: Context) -> None:
@@ -86,10 +86,10 @@ def test_timeout() -> None:
 
 
 def test_shutdown() -> None:
-    with make_context(dev_limit=1024) as context:
-        mrow = MemoryReserveOrWait(
-            Options({"memory_reserve_timeouts": "10m"}), MemoryType.DEVICE, context
-        )
+    with make_context(
+        dev_limit=1024, overwrite_options={"memory_reserve_timeouts": "10m"}
+    ) as context:
+        mrow = context.memory(MemoryType.DEVICE)
 
         @define_actor()
         async def actor1(ctx: Context) -> None:
@@ -122,10 +122,10 @@ def test_context_memory_returns_handle() -> None:
 
 
 def test_reserve_or_wait_or_overbook() -> None:
-    with make_context(dev_limit=2048) as context:
-        mrow = MemoryReserveOrWait(
-            Options({"memory_reserve_timeout": "1ms"}), MemoryType.DEVICE, context
-        )
+    with make_context(
+        dev_limit=2048, overwrite_options={"memory_reserve_timeout": "1ms"}
+    ) as context:
+        mrow = context.memory(MemoryType.DEVICE)
 
         @define_actor()
         async def actor(ctx: Context) -> None:
@@ -149,10 +149,10 @@ def test_reserve_or_wait_or_overbook() -> None:
 
 
 def test_reserve_or_wait_or_fail() -> None:
-    with make_context(dev_limit=1024) as context:
-        mrow = MemoryReserveOrWait(
-            Options({"memory_reserve_timeout": "1ms"}), MemoryType.DEVICE, context
-        )
+    with make_context(
+        dev_limit=1024, overwrite_options={"memory_reserve_timeout": "1ms"}
+    ) as context:
+        mrow = context.memory(MemoryType.DEVICE)
 
         @define_actor()
         async def actor(ctx: Context) -> None:

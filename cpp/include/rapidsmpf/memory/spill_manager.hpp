@@ -251,6 +251,21 @@ class SpillManager {
         /// manager of the previous calls.
         void reset() noexcept;
 
+        /**
+         * @brief When `request()` may start a new sweep.
+         *
+         * After a sweep in which no type had anything to spill, `request()` asks
+         * nothing until this time. A caller that waits for memory can sleep until
+         * then instead of calling `request()` repeatedly.
+         *
+         * @return The time a new sweep may start, or `std::nullopt` if `request()`
+         * isn't backing off.
+         */
+        [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
+        retry_at() const noexcept {
+            return retry_at_;
+        }
+
       private:
         /// @brief The state of this caller's requests for one memory type in the
         /// current sweep.

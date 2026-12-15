@@ -7,6 +7,8 @@
 #include <memory>
 #include <utility>
 
+#include <coro/sync_wait.hpp>
+
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/streaming/core/context.hpp>
@@ -96,6 +98,11 @@ void Context::shutdown() noexcept {
             "Context::shutdown() called from a different thread than the one that "
             "constructed the executor"
         );
+        // Shut down the memory checks first, so their tasks are resumed by a running
+        // executor and exit, instead of being dropped by a stopped one.
+        for (auto const& memory : memory_) {
+            coro::sync_wait(memory->shutdown());
+        }
         executor_->shutdown();
         spillable_messages_->clear();
     }
